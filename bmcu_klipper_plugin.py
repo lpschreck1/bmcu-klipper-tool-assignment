@@ -5,7 +5,7 @@
 # name = "BMCU-Klipper Tool Assignment"
 # description = "For the Snapmaker U1 with BMCU-Klipper. On every export it reads the printer's live tool setup, puts the print's colors on the tools that need the fewest filament swaps, and lets you adjust it in a window. Includes printer checks, backup spools, unload buttons, several printers, and bed leveling / flow calibration / timelapse for Orca's Print button. Adds itself to Snapmaker U1 process profiles and includes a BMCU panel beside the 3D view."
 # author = "Lawrence Schreck and Claude (Anthropic)"
-# version = "1.2.8"
+# version = "1.3.0"
 # type = "slicing-pipeline"
 # ///
 #
@@ -34,7 +34,8 @@ SETUP
   3. Pick a Snapmaker U1 printer profile. The plugin adds itself to the process profile's
      "Slicing Pipeline Plugin" setting (on a profile switch, a new or opened project, added
      objects or a plate change), and a notification says so: save the profile to keep it.
-     To turn that off: Plugins > this plugin > Config > add_to_process_profiles = false.
+     To turn that off: Plugins > this plugin > Config > untick "Add this plugin to the
+     process profile".
   4. If bmcu_klipper_remap.py is still under Process > Post-processing scripts, remove it.
      (If both are set, the plugin sees the file was already done and leaves it alone.)
 
@@ -47,8 +48,11 @@ SETUP
   After adding a printer that wasn't in the first prompt, restart OrcaSlicer once so it
   can approve that printer as a whole (until then it may ask again for some requests).
 
-  Settings (bmcu_klipper_remap.settings.json) and the log (bmcu_klipper_remap.log) are in
-  the plugin's folder. "Cancel export" in the window stops the export.
+  Settings are kept in OrcaSlicer's plugin config (Plugins > this plugin > Config, which has
+  its own settings page), so deleting or updating the plugin keeps them. Settings from
+  before 1.3.0 (bmcu_klipper_remap.settings.json) are moved in on the first load. The log
+  (bmcu_klipper_remap.log) is in the plugin's folder. "Cancel export" in the window stops
+  the export.
 
   Export G-code: the window has Save file and Save & print (this plugin uploads and starts
   the print). Orca's Print / Send button: the window has Save & send; it checks the printer,
@@ -340,6 +344,7 @@ def tool_record(r):
 #   keepSpares        keep duplicate spools (same type and color) free as backups when there are enough tools
 PRINTER_OPTIONS = {'matchLoaded': True, 'separateMaterials': True, 'expectMaterial': True,
                    'closeBackups': True, 'keepSpares': False, 'purgeFansOff': True}
+PRINTER_DEFAULTS = dict(PRINTER_OPTIONS)   # what a newly added printer starts with (Config page)
 PRINTER_KEYS = ('name', 'host', 'tools', 'toolsFrom') + tuple(PRINTER_OPTIONS)
 SETTINGS = dict(PRINTER_OPTIONS, name='', host='', tools=[], toolsFrom='', bedLevel=True, flowCalibrate=False,
                 timelapse=False, alsoPrint=[], endMode='AUTO')   # endMode: AUTO / UNLOAD / KEEP, or SLICED = leave it
@@ -383,28 +388,145 @@ def locked(fn):
     return wrapper
 
 
+# --- where the settings live --------------------------------------------------------
+# Since 1.3.0 everything is kept in OrcaSlicer's own plugin config (Plugins > this plugin >
+# Config), stored by Orca in <data dir>/orca_plugins/config.json. That file is outside the
+# plugin's folder, so deleting or updating the plugin keeps the settings. The config belongs
+# to the slicing-pipeline capability (CAP); the BMCU panel reaches it through the same object.
+# Before 1.3.0 they were in bmcu_klipper_remap.settings.json in the plugin's folder: the
+# first load copies that file in (and renames it *.migrated). A fresh install with no config
+# of its own (e.g. the OrcaCloud copy replacing a local one, which Orca keys separately) takes
+# the settings of another install of this plugin found in config.json.
+CONFIG_SCHEMA = 1
+CAP = {'c': None}      # the BmcuToolAssignment instance OrcaSlicer created
+SHARED_DEFAULTS = {'add_to_process_profiles': True, 'bedLevel': True, 'flowCalibrate': False, 'timelapse': False,
+                   'endMode': 'AUTO', 'alsoPrint': []}
+SETTINGS['add_to_process_profiles'] = True
+
+
+def default_config():
+    """What a fresh install starts with (also Restore defaults, minus the saved printers)."""
+    d = dict(SHARED_DEFAULTS, alsoPrint=[])
+    d.update(schema=CONFIG_SCHEMA, printerDefaults=dict(PRINTER_OPTIONS), current='', printers=[])
+    return d
+
+
+def _read_orca_config():
+    """This plugin's stored Orca config as a dict, or None when it can't be reached."""
+    c = CAP['c']
+    if c is None:
+        return None
+    try:
+        j = json.loads(c.get_config() or '{}')
+        return j if isinstance(j, dict) else {}
+    except Exception:
+        write_log('could not read the plugin config: ' + traceback.format_exc())
+        return None
+
+
+def orca_config_entries():
+    """Every stored config of a capability named TITLE in OrcaSlicer's config.json, newest
+    plugin version first: this install's, and other installs' (local vs OrcaCloud)."""
+    root = orca_data_dir()
+    if not root:
+        return []
+    try:
+        with open(os.path.join(root, 'orca_plugins', 'config.json'), encoding='utf-8-sig') as f:
+            j = json.load(f)
+    except Exception:
+        return []
+
+    def ver(e):
+        return tuple(int(x) if x.isdigit() else 0 for x in re.split(r'[.\-+]', str(e.get('plugin_version') or '0')))
+    out_ = [e for e in (j.get('config') or []) if isinstance(e, dict) and e.get('capability') == TITLE
+            and isinstance(e.get('cap_config'), dict)]
+    return sorted(out_, key=ver, reverse=True)
+
+
+def _legacy_settings():
+    """Settings saved by an older version or another install: (dict, file path or '')."""
+    files = [SETTINGS_PATH]
+    root = orca_data_dir()
+    if root:
+        pdir = os.path.join(root, 'orca_plugins')
+        for pat in (('*',), ('_subscribed', '*', '*')):
+            try:
+                import glob
+                files += sorted(glob.glob(os.path.join(pdir, *pat, NAME + '.settings.json')),
+                                key=lambda p: -os.path.getmtime(p))
+            except Exception:
+                pass
+    for p in files:
+        try:
+            with open(p, encoding='utf-8-sig') as f:
+                j = json.load(f)
+            if isinstance(j, dict) and (j.get('printers') or j.get('host') or j.get('tools')):
+                return j, p
+        except Exception:
+            continue
+    for e in orca_config_entries():
+        if e['cap_config'].get('schema') and e['cap_config'].get('printers'):
+            return e['cap_config'], ''
+    return None, ''
+
+
+def _apply_settings(j):
+    """Load a settings dict (Orca config, or an old settings file) into SETTINGS/PRINTERS."""
+    SETTINGS.update(SHARED_DEFAULTS, alsoPrint=[])
+    for k in ('bedLevel', 'flowCalibrate', 'timelapse', 'add_to_process_profiles'):
+        if j.get(k) is not None:
+            SETTINGS[k] = bool(j[k])
+    SETTINGS['alsoPrint'] = [str(h) for h in (j.get('alsoPrint') or [])]
+    em = str(j.get('endMode') or '').upper()
+    SETTINGS['endMode'] = em if em in ('SLICED', 'UNLOAD', 'KEEP') else 'AUTO'
+    pd = j.get('printerDefaults') if isinstance(j.get('printerDefaults'), dict) else {}
+    PRINTER_DEFAULTS.update({k: bool(pd.get(k, d)) for k, d in PRINTER_OPTIONS.items()})
+    if isinstance(j.get('printers'), list):
+        PRINTERS[:] = [_printer_from(x) for x in j['printers'] if isinstance(x, dict)]
+    elif j.get('tools') or j.get('host'):
+        PRINTERS[:] = [_printer_from(j)]          # settings from before multi-printer support
+    else:
+        PRINTERS[:] = []
+    cur = str(j.get('current') or '')
+    if PRINTERS:
+        _activate(next((i for i, p in enumerate(PRINTERS) if p['host'] == cur), 0))
+    else:
+        ACTIVE['i'] = -1
+        SETTINGS.update(PRINTER_DEFAULTS, name='', host='', tools=[], toolsFrom='')
+
+
 @locked
 def load_settings():
     try:
-        if os.path.exists(SETTINGS_PATH):
-            with open(SETTINGS_PATH, encoding='utf-8-sig') as f:
-                j = json.load(f)
-            for k in ('bedLevel', 'flowCalibrate', 'timelapse'):
-                if j.get(k) is not None:
-                    SETTINGS[k] = bool(j[k])
-            SETTINGS['alsoPrint'] = [str(h) for h in (j.get('alsoPrint') or [])]
-            em = str(j.get('endMode') or '').upper()
-            SETTINGS['endMode'] = em if em in ('SLICED', 'UNLOAD', 'KEEP') else 'AUTO'
-            if isinstance(j.get('printers'), list):
-                PRINTERS[:] = [_printer_from(x) for x in j['printers'] if isinstance(x, dict)]
-            elif j.get('tools') or j.get('host'):
-                PRINTERS[:] = [_printer_from(j)]          # settings from before multi-printer support
-            cur = str(j.get('current') or '')
-            idx = next((i for i, p in enumerate(PRINTERS) if p['host'] == cur), 0)
-            if PRINTERS:
-                _activate(idx)
+        j = _read_orca_config()
+        if j is None:                     # not running under a loaded capability: old file only
+            if os.path.exists(SETTINGS_PATH):
+                with open(SETTINGS_PATH, encoding='utf-8-sig') as f:
+                    _apply_settings(json.load(f))
+            return
+        # a settings file still in the plugin folder wins over a config with no printer in it
+        # (saved from the Config page before the first run could move the file in)
+        if j.get('schema') and (j.get('printers') or not os.path.exists(SETTINGS_PATH)):
+            _apply_settings(j)
+            return
+        old, path = _legacy_settings()
+        if old is None:
+            _apply_settings(dict(default_config(), **{k: j[k] for k in j if k in SHARED_DEFAULTS}))
+            return
+        if j.get('schema'):                         # keep the options saved from the Config page
+            old = dict(old, **{k: j[k] for k in j if k in SHARED_DEFAULTS or k == 'printerDefaults'})
+        elif 'add_to_process_profiles' in j:        # set in Config by an older version
+            old = dict(old, add_to_process_profiles=j['add_to_process_profiles'])
+        _apply_settings(old)
+        if save_settings():
+            write_log('settings moved into the OrcaSlicer plugin config from %s' % (path or 'another install'))
+            if path and os.path.dirname(os.path.abspath(path)) == SCRIPT_DIR:
+                try:
+                    os.replace(path, path + '.migrated')
+                except Exception:
+                    pass
     except Exception:
-        pass
+        write_log('could not load the settings: ' + traceback.format_exc())
 
 
 def _activate(i):
@@ -431,7 +553,7 @@ def switch_printer(i):
 def add_printer(host, tools, name=''):
     """Save a new printer (or replace the one with the same address) and make it active."""
     _sync_active()
-    p = dict(PRINTER_OPTIONS, name=name, host=host, tools=tools, toolsFrom=now_stamp())
+    p = dict(PRINTER_DEFAULTS, name=name, host=host, tools=tools, toolsFrom=now_stamp())
     same = [i for i, x in enumerate(PRINTERS) if x['host'] == host]
     if same:
         old = PRINTERS[same[0]]
@@ -452,23 +574,35 @@ def remove_printer(i):
         _activate(min(i, len(PRINTERS) - 1) if i == ACTIVE['i'] else (ACTIVE['i'] - (1 if i < ACTIVE['i'] else 0)))
     else:
         ACTIVE['i'] = -1
-        SETTINGS.update(PRINTER_OPTIONS, name='', host='', tools=[], toolsFrom='')
+        SETTINGS.update(PRINTER_DEFAULTS, name='', host='', tools=[], toolsFrom='')
     save_settings()
 
 
 @locked
 def save_settings():
+    """Save into OrcaSlicer's plugin config. True if it was saved."""
     _sync_active()
-    data = {k: SETTINGS[k] for k in PRINTER_KEYS + ('bedLevel', 'flowCalibrate', 'timelapse', 'alsoPrint', 'endMode')}
-    data['current'] = SETTINGS['host']
-    data['printers'] = PRINTERS
-    tmp = SETTINGS_PATH + '.tmp'
+    data = {k: SETTINGS[k] for k in SHARED_DEFAULTS}
+    data.update(schema=CONFIG_SCHEMA, printerDefaults=dict(PRINTER_DEFAULTS), current=SETTINGS['host'],
+                printers=PRINTERS)
+    c = CAP['c']
+    if c is not None:
+        try:
+            if c.save_config(json.dumps(data)):
+                return True
+            write_log('OrcaSlicer refused to save the plugin config')
+        except Exception:
+            write_log('could not save the plugin config: ' + traceback.format_exc())
+        notify(TITLE + ": couldn't save the settings in the OrcaSlicer plugin config (see %s)." % LOG_PATH, warning=True)
+        return False
+    tmp = SETTINGS_PATH + '.tmp'   # not loaded by OrcaSlicer (testing): the old settings file
     try:   # write a temp file, then swap it in: a crash mid-write never leaves half a file
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
         os.replace(tmp, SETTINGS_PATH)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def base_url(host):
@@ -3854,6 +3988,124 @@ def main(path):
     sys.exit(0)
 
 
+# ============================ Config page (Plugins > Config) ===============================
+# OrcaSlicer shows this in a sandboxed frame. It edits the same config the plugin saves:
+# window.orca.getConfig() / onConfig() give it, saveConfig() stores it. The tool setup and
+# slot layouts are left alone here; they come from the printer (Printer tools).
+CONFIG_JS = r"""
+var C = null, fresh = false, ctx = orca.getContext ? orca.getContext() : {}, dirty = false, msg = '';
+function h(tag, attrs, kids) {
+  var e = document.createElement(tag); attrs = attrs || {};
+  for (var k in attrs) { var v = attrs[k];
+    if (k === 'on') { for (var ev in v) e.addEventListener(ev, v[ev]); }
+    else if (k === 'class') e.className = v; else if (k === 'style') e.setAttribute('style', v);
+    else if (v === true) e.setAttribute(k, ''); else if (v !== false && v !== null && v !== undefined) e[k] = v; }
+  (kids || []).forEach(function (c) { if (c !== null && c !== undefined)
+    e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+  return e; }
+function locked() { return ctx.scope === 'preset' || ctx.readOnly; }
+function changed() { dirty = true; msg = ''; render(); }
+function chk(obj, key, text, dflt) {
+  var c = h('input', {type: 'checkbox', checked: obj[key] === undefined ? dflt : !!obj[key], disabled: locked()});
+  c.addEventListener('change', function () { obj[key] = c.checked; changed(); });
+  return h('label', {class: 'opt'}, [c, ' ' + text]); }
+function fill(c) {
+  c = JSON.parse(JSON.stringify(c || {}));
+  for (var k in D) if (c[k] === undefined) c[k] = JSON.parse(JSON.stringify(D[k]));
+  if (!c.printers) c.printers = [];
+  for (var k2 in D.printerDefaults) if (c.printerDefaults[k2] === undefined) c.printerDefaults[k2] = D.printerDefaults[k2];
+  return c; }
+function render() {
+  var a = document.getElementById('app'); a.innerHTML = '';
+  a.appendChild(h('h1', {}, [TITLE]));
+  if (locked()) a.appendChild(h('div', {class: 'note warn'}, [ctx.scope === 'preset'
+    ? 'These settings are shared by every profile. Change them in Plugins > ' + TITLE + ' > Config.'
+    : 'Read only.']));
+  if (fresh) a.appendChild(h('div', {class: 'note'}, [
+    'Nothing saved yet. Settings from an older version are moved in here the first time the plugin runs.']));
+
+  a.appendChild(h('h2', {}, ['General']));
+  a.appendChild(chk(C, 'add_to_process_profiles', 'Add this plugin to the process profile when a Snapmaker U1 printer profile is selected', true));
+  a.appendChild(h('div', {class: 'sub'}, ["Orca's Print / Send button and Save & print:"]));
+  a.appendChild(chk(C, 'bedLevel', 'Bed leveling before the print', true));
+  a.appendChild(chk(C, 'flowCalibrate', 'Flow calibration before the print', false));
+  a.appendChild(chk(C, 'timelapse', 'Timelapse', false));
+  var s = h('select', {disabled: locked()});
+  END_MODES.forEach(function (m) { s.appendChild(h('option', {value: m[0], selected: (C.endMode || 'AUTO') === m[0]}, [m[1]])); });
+  s.addEventListener('change', function () { C.endMode = s.value; changed(); });
+  a.appendChild(h('div', {class: 'row'}, [h('span', {}, ['At the end of the print']), s]));
+
+  a.appendChild(h('h2', {}, ['Printers']));
+  if (!C.printers.length) a.appendChild(h('p', {class: 'muted'}, [
+    'No printer saved yet. Export or print a file with a Snapmaker U1 profile and the plugin will set one up.']));
+  C.printers.forEach(function (p, i) {
+    var name = h('input', {type: 'text', value: p.name || '', placeholder: p.host, disabled: locked()});
+    name.addEventListener('input', function () { p.name = name.value; dirty = true; msg = ''; bar(); });
+    var def = h('input', {type: 'radio', name: 'cur', checked: C.current === p.host || (!C.current && i === 0), disabled: locked()});
+    def.addEventListener('change', function () { C.current = p.host; changed(); });
+    var forget = h('button', {disabled: locked(), on: {click: function () {
+      C.printers.splice(i, 1);
+      C.alsoPrint = (C.alsoPrint || []).filter(function (x) { return x !== p.host; });
+      if (C.current === p.host) C.current = C.printers.length ? C.printers[0].host : '';
+      changed(); }}}, ['Forget']);
+    var tools = (p.tools || []).length;
+    var box = h('div', {class: 'printer'}, [
+      h('div', {class: 'row'}, [h('label', {}, [def, ' Use first']), name, h('span', {class: 'muted'}, [p.host]),
+        h('span', {class: 'sp'}), forget]),
+      h('div', {class: 'muted small'}, [tools + ' tools' + (p.toolsFrom ? ', read from the printer ' + p.toolsFrom : '') +
+        '. Tools, slot layout and what is turned off: Printer tools in the assignment window.'])]);
+    OPTS.forEach(function (o) { box.appendChild(chk(p, o[0], o[1], D.printerDefaults[o[0]])); });
+    a.appendChild(box); });
+
+  a.appendChild(h('h2', {}, ['New printers start with']));
+  OPTS.forEach(function (o) { a.appendChild(chk(C.printerDefaults, o[0], o[1], D.printerDefaults[o[0]])); });
+  bar(); }
+function bar() {
+  var b = document.getElementById('bar'); b.innerHTML = '';
+  if (locked()) { b.hidden = true; return; }
+  b.appendChild(h('span', {class: 'muted'}, [msg || (dirty ? 'Unsaved changes' : '')]));
+  b.appendChild(h('span', {class: 'sp'}));
+  b.appendChild(h('button', {title: 'Defaults for every option; saved printers and their tools are kept', on: {click: function () {
+    var keep = {printers: C.printers, current: C.current, alsoPrint: C.alsoPrint};
+    C = fill(keep);
+    C.printers.forEach(function (p) { OPTS.forEach(function (o) { p[o[0]] = D.printerDefaults[o[0]]; }); });
+    changed(); }}}, ['Restore defaults']));
+  b.appendChild(h('button', {disabled: !dirty, on: {click: function () { C = fill(orca.getConfig()); dirty = false; msg = ''; render(); }}}, ['Revert']));
+  b.appendChild(h('button', {class: 'primary', disabled: !dirty, on: {click: function () {
+    var out = JSON.parse(JSON.stringify(C)); out.schema = D.schema;
+    out.printers.forEach(function (p) { p.name = String(p.name || '').trim(); });
+    dirty = false; msg = 'Saving...'; orca.saveConfig(out); bar(); }}}, ['Save'])); }
+orca.onConfig(function (cfg) {
+  if (orca.getContext) ctx = orca.getContext();
+  if (dirty && C) return;                // don't drop edits in progress
+  if (msg === 'Saving...') msg = 'Saved. Takes effect from the next export.';
+  fresh = !cfg || cfg.schema === undefined; C = fill(cfg); render(); });
+"""
+
+CONFIG_CSS = r"""
+.opt { display: block; margin: 3px 0 3px 2px; } .printer { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: 8px 0; }
+.printer input[type=text] { width: 180px; } .sp { flex: 1; } #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex;
+gap: 8px; align-items: center; padding: 10px 16px; background: var(--bg); border-top: 1px solid var(--line); }
+.note { background: var(--band); }
+"""
+
+NOTE_PAGE = ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>' + PAGE_CSS.replace('%', '%%') +
+             '</style></head><body><div id="app"><p>Nothing to set here. The plugin\'s settings are under '
+             '<b>%s</b> in this Config tab.</p></div></body></html>')
+
+
+def html_escape(s):
+    return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+
+def config_page():
+    data = {'TITLE': TITLE, 'END_MODES': END_MODES, 'OPTS': TOOL_OPTIONS, 'D': default_config()}
+    consts = ''.join('var %s = %s;\n' % (k, json.dumps(v).replace('<', '\\u003c')) for k, v in data.items())
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>' + PAGE_CSS + CONFIG_CSS + '</style></head><body>'
+            '<div id="app"><p class="muted">Loading...</p></div><div id="bar"></div><script>' + consts + CONFIG_JS +
+            '</script></body></html>')
+
+
 # ============================ OrcaSlicer plugin entry points ===============================
 STANDALONE_MARKS = ('; bmcu_klipper_remap:', '; bmcu_remap:')
 OLD_CAP_NAMES = ('BMCU-Klipper tool assignment',)   # names used by earlier versions
@@ -3870,17 +4122,27 @@ class BmcuToolAssignment(orca.slicing.SlicingPipelineCapabilityBase):
     # Plugin" setting; there's no global switch. So whenever a profile is selected with a U1
     # printer profile active, the plugin adds itself there if it's missing. Plugins can't save
     # profiles, so it shows as an unsaved edit until the profile is saved (it works for slicing
-    # right away). Turn it off in the Plugins window: Config > add_to_process_profiles = false.
+    # right away). Turn it off in the Plugins window: Config > "Add this plugin to Snapmaker U1
+    # process profiles".
     def get_default_config(self):
-        return {'add_to_process_profiles': True}
+        return default_config()
+
+    def has_config_ui(self):
+        return True
+
+    def get_config_ui(self):
+        return config_page()
 
     def _auto_add_on(self):
+        CAP['c'] = self
         try:
             return bool(json.loads(self.get_config() or '{}').get('add_to_process_profiles', True))
         except Exception:
             return True
 
     def on_load(self):
+        CAP['c'] = self
+        in_thread(load_settings)          # moves settings from before 1.3.0 into the Orca config now
         if self._auto_add_on():
             in_thread(lambda: (time.sleep(3), ensure_in_process_profile(self.get_name())))
 
@@ -3918,6 +4180,7 @@ class BmcuToolAssignment(orca.slicing.SlicingPipelineCapabilityBase):
             notify(TITLE + ': this file was already processed by bmcu_klipper_remap.py. Remove it from Process > '
                    'Post-processing scripts so only the plugin runs.', warning=True)
             return orca.ExecutionResult.success('BMCU: already processed by the standalone script')
+        CAP['c'] = self
         CTX['ctx'] = ctx
         PP_ENV.clear()
         PP_ENV.update(host=str(ctx.host or ''), output=str(ctx.output_name or ''))
@@ -3957,6 +4220,12 @@ class BmcuPanelScript(orca.script.ScriptPluginCapabilityBase):
 
     def get_name(self):
         return 'Show the BMCU panel'
+
+    def has_config_ui(self):
+        return True
+
+    def get_config_ui(self):
+        return NOTE_PAGE % html_escape(TITLE)
 
     def execute(self):
         if PANEL['p'] is None:
@@ -4023,18 +4292,23 @@ def notify(text, warning=False):
 
 
 def saved_printer_urls():
-    """http://host for every saved printer, read straight from the settings file."""
+    """http://host for every saved printer. Runs when the plugin loads, before OrcaSlicer has
+    made the capability, so it reads OrcaSlicer's config.json (every install of this plugin)
+    and any settings file from before 1.3.0 directly."""
     urls = []
-    try:
-        with open(SETTINGS_PATH, encoding='utf-8-sig') as f:
-            j = json.load(f)
-        hosts = [p.get('host') for p in (j.get('printers') or [])] + [j.get('host')]
-        for h in hosts:
-            b = base_url(h)
-            if b and b not in urls:
-                urls.append(b)
-    except Exception:
-        pass
+    sources = [e['cap_config'] for e in orca_config_entries()]
+    old, _ = _legacy_settings()
+    if old:
+        sources.append(old)
+    for j in sources:
+        try:
+            hosts = [p.get('host') for p in (j.get('printers') or []) if isinstance(p, dict)] + [j.get('host')]
+            for h in hosts:
+                b = base_url(h)
+                if b and b not in urls:
+                    urls.append(b)
+        except Exception:
+            pass
     return urls
 
 

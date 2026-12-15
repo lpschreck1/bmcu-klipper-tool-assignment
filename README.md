@@ -20,6 +20,7 @@ Mostly AI, but it works.
 - **Backup spools.** If a spool runs out, the print continues from a spool you pick, or automatically from a same-type, close-color spool.
 - **End of print.** You choose what happens to the BMCU filament: BMCU decides, Unload, Keep loaded, or As sliced.
 - **Head controls.** Unload filament from a head, confirm uncertain routes, and refresh from the printer.
+- **Settings in OrcaSlicer.** Options and saved printers are under **Plugins > BMCU-Klipper Tool Assignment > Config**, on their own settings page, and survive updates.
 - **Several printers.** Each printer keeps its own tools and options. Switch between them in the window, or send the same file to several printers at once.
 - **Orca's Print button.** It sets bed leveling, flow calibration and timelapse on the U1 before Orca uploads and starts the print.
 - **Cleaner tool changes.**
@@ -48,7 +49,15 @@ Nothing else needs installing. The plugin is a single Python file and uses only 
    Each person is asked about their own printers; no address is built into the file.
 4. Select a Snapmaker U1 printer profile. The plugin adds itself to the process profile's **Slicing Pipeline Plugin** setting and shows a notification. **Save the process profile** to keep the change.
 
-To update, delete the old plugin in the Plugins window and install the new file. Installing over the top can fail. Deleting the plugin also deletes its settings, so copy `bmcu_klipper_remap.settings.json` out of the plugin folder first and put it back afterwards.
+To update, delete the old plugin in the Plugins window and install the new file. Installing over the top can fail. Since 1.3.0 the settings are kept in OrcaSlicer's plugin config, outside the plugin folder, so deleting the plugin keeps them.
+
+Updating from 1.2.x, which kept its settings in the plugin folder:
+
+1. Copy `bmcu_klipper_remap.settings.json` out of the plugin folder.
+2. Delete the old plugin and install 1.3.0.
+3. Put the file in the new plugin's folder and restart OrcaSlicer.
+
+On its first load 1.3.0 moves the file into OrcaSlicer's plugin config and renames it `bmcu_klipper_remap.settings.json.migrated`. If you later switch between a local copy and the OrcaCloud copy, the new one takes over the other's settings the first time it loads.
 
 ### Recommended: safety guard
 
@@ -99,12 +108,17 @@ Open it with **Plugins > BMCU-Klipper Tool Assignment > "Show the BMCU panel" > 
 
 ## Settings and logs
 
-Both files are in the plugin's folder inside OrcaSlicer's data folder:
+Settings are under **Plugins > BMCU-Klipper Tool Assignment > Config**. The page there has:
 
-- `bmcu_klipper_remap.settings.json`: saved printers, tools, slot layouts and options.
-- `bmcu_klipper_remap.log`: errors and warnings. Include it when reporting a problem.
+- **General:** add the plugin to Snapmaker U1 process profiles, the bed leveling / flow calibration / timelapse defaults for printing, and what happens to the BMCU filament at the end of the print.
+- **Printers:** each saved printer, with its name, which one is used first, its Printer tools options, and **Forget**.
+- **New printers start with:** the options a newly added printer gets.
 
-To stop the plugin adding itself to process profiles, set `add_to_process_profiles = false` under **Plugins > BMCU-Klipper Tool Assignment > Config**.
+The tool setup and slot layouts come from the printer, so they're changed in **Printer tools…**, not here. Changes made on the Config page take effect from the next export.
+
+OrcaSlicer stores this in `orca_plugins/config.json` in its data folder. A process profile's own plugin configuration shows the same settings read-only: they're shared by every profile.
+
+The log, `bmcu_klipper_remap.log`, is in the plugin's folder. It lists errors and warnings. Include it when reporting a problem.
 
 ## How the G-code is changed
 
