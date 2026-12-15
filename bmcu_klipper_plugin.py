@@ -6,7 +6,6 @@
 # description = "For the Snapmaker U1 with BMCU-Klipper. On every export it reads the printer's live tool setup, puts the print's colors on the tools that need the fewest filament swaps, and lets you adjust it in a window. Includes printer checks, backup spools, unload buttons, several printers, and bed leveling / flow calibration / timelapse for Orca's Print button. Adds itself to Snapmaker U1 process profiles and includes a BMCU panel beside the 3D view."
 # author = "Lawrence Schreck and Claude (Anthropic)"
 # version = "1.3.0"
-# type = "slicing-pipeline"
 # ///
 #
 # BMCU-Klipper Tool Assignment
@@ -51,8 +50,9 @@ SETUP
   Settings are kept in OrcaSlicer's plugin config (Plugins > this plugin > Config, which has
   its own settings page), so deleting or updating the plugin keeps them. Settings from
   before 1.3.0 (bmcu_klipper_remap.settings.json) are moved in on the first load. The log
-  (bmcu_klipper_remap.log) is in the plugin's folder. "Cancel export" in the window stops
-  the export.
+  (bmcu_klipper_remap.log) is in OrcaSlicer's data folder for this plugin
+  (orca_plugins/plugin_data/...), which also survives updates. "Cancel export" in the window
+  stops the export.
 
   Export G-code: the window has Save file and Save & print (this plugin uploads and starts
   the print). Orca's Print / Send button: the window has Save & send; it checks the printer,
@@ -106,7 +106,8 @@ THE ASSIGNMENT WINDOW
 
 SEVERAL PRINTERS
   Every printer you add keeps its own tools, slot layout and Printer tools options. The
-  window opens on the printer you used last; the Printer list at the top switches to
+  window opens on the printer set as the printer profile's print host when it's saved,
+  otherwise on the printer you used last; the Printer list at the top switches to
   another (it re-reads that printer and redoes the layout), "Add printer..." finds and
   adds one, "Remove" forgets the one shown. "Also print on" sends the same file to other
   saved printers with Save & print: the tool layout only fits printers whose tools sit
@@ -199,7 +200,7 @@ COMBINE_SEARCH_MS = 5000
 NAME = 'bmcu_klipper_remap'
 TITLE = 'BMCU-Klipper Tool Assignment'   # name shown in messages and window titles
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_PATH = os.path.join(SCRIPT_DIR, NAME + '.log')
+LOG_PATH = os.path.join(SCRIPT_DIR, NAME + '.log')   # moved to Orca's plugin data folder by use_storage_log()
 SETTINGS_PATH = os.path.join(SCRIPT_DIR, NAME + '.settings.json')
 U1_FEEDER_MAP = {1: ('left', 1), 2: ('left', 0), 3: ('right', 0), 4: ('right', 1)}
 
@@ -212,6 +213,19 @@ def out(msg):
     STATE['last_out'] = msg
     try:
         print(msg, flush=True)
+    except Exception:
+        pass
+
+
+def use_storage_log():
+    """Keep the log in OrcaSlicer's data folder for this plugin (orca_plugins/plugin_data/...),
+    which survives updates, instead of the plugin's own folder. Must run in a plugin callback.
+    A cloud copy has no such folder while no one is signed in: the log stays where it is."""
+    global LOG_PATH
+    try:
+        d = os.fspath(str(orca.host.plugin.storage()))
+        if d and os.path.isdir(d):
+            LOG_PATH = os.path.join(d, NAME + '.log')
     except Exception:
         pass
 
@@ -399,6 +413,9 @@ def locked(fn):
 # the settings of another install of this plugin found in config.json.
 CONFIG_SCHEMA = 1
 CAP = {'c': None}      # the BmcuToolAssignment instance OrcaSlicer created
+# the stored config as the plugin last read or saved it ('raw', to spot Config page edits) and
+# the plugin's own settings at that moment ('base', what a merge compares both sides with)
+LAST_CFG = {'raw': None, 'base': None}
 SHARED_DEFAULTS = {'add_to_process_profiles': True, 'bedLevel': True, 'flowCalibrate': False, 'timelapse': False,
                    'endMode': 'AUTO', 'alsoPrint': []}
 SETTINGS['add_to_process_profiles'] = True
@@ -508,6 +525,7 @@ def load_settings():
         # (saved from the Config page before the first run could move the file in)
         if j.get('schema') and (j.get('printers') or not os.path.exists(SETTINGS_PATH)):
             _apply_settings(j)
+            LAST_CFG.update(raw=j, base=json.loads(_canon(_settings_data())))
             return
         old, path = _legacy_settings()
         if old is None:
@@ -578,17 +596,65 @@ def remove_printer(i):
     save_settings()
 
 
-@locked
-def save_settings():
-    """Save into OrcaSlicer's plugin config. True if it was saved."""
+def _canon(x):
+    return json.dumps(x, sort_keys=True, default=str)
+
+
+def merge_config(mine, base, theirs):
+    """Three-way merge of the plugin's settings (mine) with the stored config (theirs), both
+    changed since base. Per field, whichever side changed it wins, the plugin's own side on a
+    clash. A printer forgotten on the Config page stays forgotten; one added on either side
+    is kept."""
+    def pick(m, b, t):
+        return m if (t is None or _canon(m) != _canon(b)) else t
+
+    out_ = {k: pick(mine.get(k), base.get(k), theirs.get(k)) for k in mine if k != 'printers'}
+    md, bd, td = (x.get('printerDefaults') or {} for x in (mine, base, theirs))
+    out_['printerDefaults'] = {k: pick(md.get(k), bd.get(k), td.get(k)) for k in md}
+    bp = {p.get('host'): p for p in base.get('printers') or [] if isinstance(p, dict)}
+    tp = {p.get('host'): p for p in theirs.get('printers') or [] if isinstance(p, dict)}
+    mine_hosts = {p['host'] for p in mine['printers']}
+    printers = []
+    for p in mine['printers']:
+        h = p['host']
+        if h in tp:
+            b = bp.get(h, {})
+            printers.append({k: pick(p.get(k), b.get(k), tp[h].get(k)) for k in set(p) | set(tp[h])})
+        elif h not in bp:
+            printers.append(p)          # added by the plugin since
+    printers += [q for h, q in tp.items() if h not in mine_hosts and h not in bp]   # added on the page
+    hosts = [p.get('host') for p in printers]
+    out_['printers'] = printers
+    out_['alsoPrint'] = [h for h in (out_.get('alsoPrint') or []) if h in hosts]
+    if out_.get('current') not in hosts:
+        out_['current'] = hosts[0] if hosts else ''
+    return out_
+
+
+def _settings_data():
     _sync_active()
     data = {k: SETTINGS[k] for k in SHARED_DEFAULTS}
     data.update(schema=CONFIG_SCHEMA, printerDefaults=dict(PRINTER_DEFAULTS), current=SETTINGS['host'],
                 printers=PRINTERS)
+    return data
+
+
+@locked
+def save_settings():
+    """Save into OrcaSlicer's plugin config. True if it was saved."""
+    data = _settings_data()
     c = CAP['c']
     if c is not None:
+        stored = _read_orca_config()
+        base = LAST_CFG['base']
+        if stored and stored.get('schema') and base is not None and _canon(stored) != _canon(LAST_CFG['raw']):
+            # changed on the Config page since the plugin read it: keep both sides' changes
+            data = merge_config(data, base, stored)
+            _apply_settings(data)
+            write_log('settings changed on the Config page were merged with the plugin\'s own changes')
         try:
             if c.save_config(json.dumps(data)):
+                LAST_CFG.update(raw=json.loads(_canon(data)), base=json.loads(_canon(data)))
                 return True
             write_log('OrcaSlicer refused to save the plugin config')
         except Exception:
@@ -603,6 +669,17 @@ def save_settings():
         return True
     except Exception:
         return False
+
+
+def find_printer(host):
+    """Index of the saved printer a print host names (address or name; http:// and a trailing
+    / ignored), or -1."""
+    def norm(h):
+        return re.sub(r'^https?://', '', str(h or '').strip(), flags=re.I).rstrip('/').lower()
+    h = norm(host)
+    if not h:
+        return -1
+    return next((i for i, p in enumerate(PRINTERS) if h in (norm(p['host']), str(p['name']).strip().lower())), -1)
 
 
 def base_url(host):
@@ -3792,17 +3869,19 @@ def main(path):
             orca_uploads = True
     opt = {'bed': bool(SETTINGS['bedLevel']), 'flow': bool(SETTINGS['flowCalibrate']), 'tl': bool(SETTINGS['timelapse'])}
 
-    # --- which printer: the last one used; Orca's Print / Send goes to its profile's printer ---
+    # --- which printer: the one set as the printer profile's print host if it's saved (Orca's
+    # Print / Send always goes there, and reads and adds it if it isn't saved yet); otherwise,
+    # for Export G-code, the last one used ---
     target_host = str(SETTINGS['host'] or '')
     new_host = ''
-    orca_host = str(PP_ENV.get('print_host', '') or '').strip() if orca_uploads else ''
+    orca_host = str(PP_ENV.get('print_host', '') or '').strip()
     if orca_host:
-        i = next((i for i, p in enumerate(PRINTERS) if orca_host.lower() in (p['host'].lower(), p['name'].lower())), -1)
+        i = find_printer(orca_host)
         if i >= 0:
             if i != ACTIVE['i']:
                 switch_printer(i)
             target_host = SETTINGS['host']
-        else:
+        elif orca_uploads:
             target_host = new_host = orca_host               # not saved yet: read and add it
     also = []
 
@@ -4142,6 +4221,7 @@ class BmcuToolAssignment(orca.slicing.SlicingPipelineCapabilityBase):
 
     def on_load(self):
         CAP['c'] = self
+        use_storage_log()
         in_thread(load_settings)          # moves settings from before 1.3.0 into the Orca config now
         if self._auto_add_on():
             in_thread(lambda: (time.sleep(3), ensure_in_process_profile(self.get_name())))

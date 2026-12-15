@@ -21,7 +21,7 @@ Mostly AI, but it works.
 - **End of print.** You choose what happens to the BMCU filament: BMCU decides, Unload, Keep loaded, or As sliced.
 - **Head controls.** Unload filament from a head, confirm uncertain routes, and refresh from the printer.
 - **Settings in OrcaSlicer.** Options and saved printers are under **Plugins > BMCU-Klipper Tool Assignment > Config**, on their own settings page, and survive updates.
-- **Several printers.** Each printer keeps its own tools and options. Switch between them in the window, or send the same file to several printers at once.
+- **Several printers.** Each printer keeps its own tools and options. The window opens on the printer set as the printer profile's print host, if it's saved. Switch between them in the window, or send the same file to several printers at once.
 - **Orca's Print button.** It sets bed leveling, flow calibration and timelapse on the U1 before Orca uploads and starts the print.
 - **Cleaner tool changes.**
   - It removes the un-retract Orca adds after a change to a BMCU tool, which pushes a blob out at the prime tower.
@@ -32,7 +32,7 @@ Mostly AI, but it works.
 
 ## Requirements
 
-- OrcaSlicer **2.5.0 or newer**, which added plugin support.
+- OrcaSlicer **2.5.0 or newer**, which added plugin support. 2.5.4 or newer is recommended: if a plugin fails to load, it shows why.
 - A Snapmaker U1 with BMCU-Klipper installed and running.
 - A Snapmaker U1 printer profile in OrcaSlicer with the printer's address set as its print host. BMCU-Klipper's own U1 profile is in its repository under `printers/Snapmaker_U1/Snapmaker_Orca`.
 
@@ -118,7 +118,7 @@ The tool setup and slot layouts come from the printer, so they're changed in **P
 
 OrcaSlicer stores this in `orca_plugins/config.json` in its data folder. A process profile's own plugin configuration shows the same settings read-only: they're shared by every profile.
 
-The log, `bmcu_klipper_remap.log`, is in the plugin's folder. It lists errors and warnings. Include it when reporting a problem.
+The log, `bmcu_klipper_remap.log`, lists errors and warnings. Include it when reporting a problem. It's in OrcaSlicer's data folder under `orca_plugins/plugin_data/`, in the folder named after the plugin, so it's kept when the plugin is updated. A copy from OrcaCloud keeps its log in the plugin's own folder while nobody is signed in to OrcaCloud.
 
 ## How the G-code is changed
 
@@ -130,6 +130,16 @@ The log, `bmcu_klipper_remap.log`, is in the plugin's folder. It lists errors an
 - **Backups** become `BMCU_PRINT_REFILL`, and the end-of-print choice becomes `BMCU_PRINT_END`.
 - **Tool changes:** the un-retract after a change to a BMCU tool is removed, and part-fan-off commands are added before each tool change, if that option is on.
 - **Time estimates:** the estimated printing time and the `M73` progress lines are updated.
+
+## Development
+
+The tests run outside OrcaSlicer, with a stand-in for its `orca` module. They cover where the settings are kept, moving them in from older versions, merging them with edits from the Config page, and the Config page's script (which needs Node.js):
+
+```
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions runs them on every push and pull request.
 
 ## Credits
 
