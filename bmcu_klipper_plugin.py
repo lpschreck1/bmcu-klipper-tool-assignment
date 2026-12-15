@@ -5,7 +5,7 @@
 # name = "BMCU-Klipper Tool Assignment"
 # description = "For the Snapmaker U1 with BMCU-Klipper. On every export it reads the printer's live tool setup, puts the print's colors on the tools that need the fewest filament swaps, and lets you adjust it in a window. Includes printer checks, backup spools, unload buttons, several printers, and bed leveling / flow calibration / timelapse for Orca's Print button. Adds itself to Snapmaker U1 process profiles and includes a BMCU panel beside the 3D view."
 # author = "Lawrence Schreck and Claude (Anthropic)"
-# version = "1.1.0"
+# version = "1.2.8"
 # type = "slicing-pipeline"
 # ///
 #
@@ -111,9 +111,11 @@ SEVERAL PRINTERS
 PRINTER TOOLS
   BMCU-Klipper's live setup: which T number each channel is, which head it's routed to,
   and what's loaded. Untick tools the optimizer must not use and set your slot layout.
-  BMCU-Klipper owns any head with BMCU channels routed to it, so that head's stock
-  feeder is locked (detach the channels in the BMCU panel to use it). Stock filament
-  sitting in a head blocks that head's BMCU channels until it's unloaded and pulled out.
+  A stock feeder on a head that also has BMCU channels can't retract, so it can only be
+  the LAST color that head prints. It's usable once BMCU-Klipper has released the head
+  (no BMCU filament in it - unload it first), and only on a BMCU-Klipper build that can
+  hand a BMCU head back to its stock feeder mid-print; otherwise it stays locked. Stock filament sitting in a head blocks
+  that head's BMCU channels until it's unloaded and pulled out.
   Options: prefer tools already holding the print's colors; keep filament types on
   separate heads; have the printer refuse to start if a channel is labeled with another
   filament type; continue from a same-type, close-color spool when one runs out; keep
@@ -123,7 +125,8 @@ PRINTER TOOLS
 
 PRINT TIME
   A head change costs Orca's machine_tool_change_time; a background swap adds
-  BACKGROUND_SWAP_EXTRA; a back-to-back swap costs SWAP_SECONDS in total. Bed leveling
+  BACKGROUND_SWAP_EXTRA; a back-to-back swap costs SWAP_SECONDS in total; a swap to a stock
+  feeder adds STOCK_SWAP_EXTRA (Snapmaker's slower stock load). Bed leveling
   and flow calibration add their time when ticked. The estimated printing time and M73
   progress lines are rewritten to match.
 
@@ -170,6 +173,10 @@ ALWAYS_SHOW_GUI = True
 # time estimate (OrcaSlicer counts every tool change the same).
 SWAP_SECONDS = 90             # filament swap on the head that's printing (no background swap)
 BACKGROUND_SWAP_EXTRA = 15    # extra over a normal head change when BMCU swapped in the background
+# A swap to a stock feeder on a head the BMCU also feeds is slower: Snapmaker's own load
+# pushes the filament from the feeder, then heats, checks and purges (about 70 s measured
+# on a U1, against about 15 s for a prestaged BMCU channel).
+STOCK_SWAP_EXTRA = 55         # added to either kind of swap when the new tool is a stock feeder
 HEAD_CHANGE_SECONDS = None    # change to another head; None = Orca's machine_tool_change_time
 # Added before the print when Save & print runs them. Snapmaker's figures: bed leveling
 # about 5-7 minutes; dynamic flow calibration about 3m30s per head the print uses.
@@ -180,6 +187,9 @@ FLOW_CAL_SECONDS_PER_HEAD = 210
 DROP_TOOLCHANGE_UNRETRACT = True
 FIRST_BMCU_TOOL = 4           # T0-T3 are the U1's stock heads, BMCU channels start at T4
 SEARCH_TIME_MS = 30000        # layout search time limit
+# When no layout fits with every color on its own tool: time limit per try while
+# combining colors (fewest combined first) to find one that does.
+COMBINE_SEARCH_MS = 5000
 # ============================================================================
 
 NAME = 'bmcu_klipper_remap'
@@ -305,6 +315,10 @@ def tool_record(r):
         'present': b('present', True),          # has filament (last refresh)
         'stockLoaded': b('stockLoaded'),        # stock tool: its filament is in the head's shared path
         'stockPull': b('stockPull'),            # stock tool: unloaded from the head but still in the feeder
+        # stock tool: BMCU-Klipper still holds its head (None = saved before this was read)
+        'stockBlocked': None if r.get('stockBlocked') is None else bool(r.get('stockBlocked')),
+        'stockBlockWhy': str(r.get('stockBlockWhy') or ''),
+        'stockAutoOff': b('stockAutoOff'),      # stock tool: its saved auto feed setting is off
         'loaded': b('loaded'),                  # BMCU channel: loaded through to the head
         'enabled': b('enabled'),
         'slot': slot,
@@ -498,18 +512,68 @@ def http_json(url, timeout, data=None, method=None):
 
 
 # --- tool locking / slots -------------------------------------------------------------
+def shares_bmcu_head(r, alltools):
+    """True if BMCU channels are routed to the same head as stock tool r."""
+    return any(o['source'] == 'bmcu' and o['routed'] and o['head'] == r['head'] for o in alltools)
+
+
+def handback_refusal(head, own, pth, bmcu):
+    """Why BMCU-Klipper would refuse a print that uses this head's stock feeder while
+    BMCU filament is in the head ('' when it would accept it). Mirrors its print-plan
+    check (_u1_native_take_over_refusal)."""
+    if own == 'bmcu_busy':
+        return 'BMCU-Klipper is still working on this head - wait for it to finish, then press Refresh'
+    loaded = [r for r in bmcu if r['head'] == head and r.get('loaded')]
+    if len(loaded) > 1:
+        return '%d BMCU channels are loaded into this head' % len(loaded)
+    if not pth or pth.get('known') is not True:
+        return "BMCU-Klipper can't read this head's stock path - press Refresh from printer"
+    cs = str(pth.get('channel_state') or '').lower() or 'none'
+    if pth.get('busy') is not False:
+        if cs == 'preload_finish' and not pth.get('preload_clear'):
+            return ("the stock filament is preloaded and 'Stock preload parks before the BMCU "
+                    "join' is off for head %d (BMCU panel) - so it counts as blocking the "
+                    "shared path" % head)
+        return 'stock filament is in the shared path (%s) - pull it back into the feeder' % cs
+    if pth.get('feeder_input_detected') is not True:
+        return 'no filament at head %d\'s stock feeder' % head
+    return ''
+
+
+def stock_blocked(r, alltools):
+    """A stock feeder whose head BMCU-Klipper hasn't released (BMCU filament in the head,
+    a safety hold, or an unknown owner). A head that's only routed to BMCU, with its path
+    empty, is released, so its stock feeder can print - as the head's last color."""
+    if r['source'] != 'stock':
+        return False
+    b = r.get('stockBlocked')
+    if b is None:              # saved before the head's owner was read: assume it's held
+        return shares_bmcu_head(r, alltools)
+    return bool(b)
+
+
+def stock_block_text(h, alltools):
+    """Why head h's BMCU channels are blocked by its stock feeder ('' if they aren't)."""
+    for o in alltools:
+        if o['source'] == 'stock' and o['head'] == h and o['stockLoaded']:
+            if o['stockPull']:
+                return ("stock filament is parked in head %d's feeder - pull it out of the feeder "
+                        "(BMCU-Klipper can't tell whether its tip is clear of the shared tube)" % h)
+            return 'stock filament is in head %d - unload it and pull it out of the feeder' % h
+    return ''
+
+
 def tool_locked(r, alltools):
-    """Unusable no matter what's ticked: unrouted, a stock feeder on a head with BMCU
-    channels routed to it, or a BMCU channel on a head with stock filament in it."""
+    """Unusable no matter what's ticked: unrouted, a stock feeder on a head BMCU-Klipper
+    still holds, or a BMCU channel on a head with stock filament in it."""
     if not r['routed'] or r['head'] <= 0:
         return True
-    for o in alltools:
-        if o['head'] != r['head']:
-            continue
-        if r['source'] == 'stock' and o['source'] == 'bmcu' and o['routed']:
-            return True
-        if r['source'] == 'bmcu' and o['source'] == 'stock' and o['stockLoaded']:
-            return True
+    if stock_blocked(r, alltools):
+        return True
+    if r['source'] == 'bmcu':
+        for o in alltools:
+            if o['head'] == r['head'] and o['source'] == 'stock' and o['stockLoaded']:
+                return True
     return False
 
 
@@ -608,9 +672,21 @@ def get_printer_tools(host, old_tools, timeout=15):
 
     tools = []
     endpoints = b.get('endpoints') or {}
+    # Stock BMCU-Klipper 1.1.2 can't switch a BMCU head to its stock feeder mid-print
+    # (the background hand-back fails, and the U1's lagging head sensor skips the
+    # stock load). Builds with those fixes report u1_preload_clear for each head.
+    handback_ok = any(
+        isinstance(e, dict) and (
+            'u1_preload_clear' in (e.get('capabilities') or {}) or
+            'preload_clear' in ((e.get('owner') or {}).get('path') or {}))
+        for e in endpoints.values())
     for t in range(FIRST_BMCU_TOOL):
         in_head = False; has = True; pull = False
+        shared = (t + 1) in routed_heads
+        blocked = shared; why = 'BMCU-Klipper did not report who owns this head' if shared else ''
+        auto_off = False
         ep = endpoints.get('u1_head%d' % t)
+        own = ''; owner = {}; pth = None
         if ep:
             owner = ep.get('owner') or {}
             own = str(owner.get('owner') or '')
@@ -622,6 +698,30 @@ def get_printer_tools(host, old_tools, timeout=15):
                 has = in_head or pth.get('feeder_input_detected') is True
                 cs = str(pth.get('channel_state') or '').lower()
                 pull = in_head and cs in ('unload_finish', 'preload_finish')
+            if shared:
+                if own in ('native', 'native_busy'):
+                    blocked = False; why = ''
+                elif own in ('bmcu', 'bmcu_busy'):
+                    if handback_ok:
+                        # Builds with the hand-back fixes unload the BMCU filament and
+                        # switch the head to its stock feeder when the print first uses
+                        # it - but only when BMCU-Klipper will accept that at print
+                        # start. Same checks as its print plan, so a print that would
+                        # be refused there is caught here, before it is sent.
+                        why = handback_refusal(t + 1, own, pth, bmcu)
+                        blocked = bool(why)
+                    else:
+                        why = 'BMCU filament is in this head - unload it to use the stock feeder'
+                elif own == 'safety_hold':
+                    why = 'BMCU-Klipper has a safety hold on this head (%s)' % (owner.get('reason') or 'see the BMCU panel')
+                elif own:
+                    why = "BMCU-Klipper hasn't released this head (owner: %s)" % own
+                stock_src = owner.get('stock_source') or {}
+                auto_off = stock_src.get('user_auto_enabled') is False
+        if shared and not handback_ok:
+            blocked = True
+            why = ("this BMCU-Klipper version can't switch a BMCU head to its stock feeder "
+                   "mid-print, so it stays locked")
         s_mat = ''; s_col = ''
         if has and ptc:
             types = ptc.get('filament_type') or []
@@ -636,7 +736,8 @@ def get_printer_tools(host, old_tools, timeout=15):
                     s_col = '#' + v[:6]
         tools.append({'tool': t, 'head': t + 1, 'source': 'stock', 'label': 'Head %d stock feeder' % (t + 1),
                       'material': s_mat, 'color': s_col, 'routed': True, 'present': has,
-                      'stockLoaded': in_head, 'stockPull': pull, 'loaded': False})
+                      'stockLoaded': in_head, 'stockPull': pull, 'loaded': False,
+                      'stockBlocked': blocked, 'stockBlockWhy': why, 'stockAutoOff': auto_off})
     tools += bmcu
     # nozzle size of each head, from the printer's config (extruder, extruder1 ...)
     cfg = ((status.get('configfile') or {}).get('settings') or {})
@@ -648,7 +749,7 @@ def get_printer_tools(host, old_tools, timeout=15):
         if o is not None and o['source'] == r['source']:
             r['enabled'] = bool(o['enabled']); r['slot'] = int(o['slot'])
         elif r['source'] == 'stock':
-            r['enabled'] = r['head'] not in routed_heads; r['slot'] = 0
+            r['enabled'] = handback_ok or r['head'] not in routed_heads; r['slot'] = 0
         else:
             r['enabled'] = True; r['slot'] = 0
     complete_slots(tools)
@@ -1877,28 +1978,122 @@ TOOL_OPTIONS = [('matchLoaded', "When layouts tie on swaps, prefer tools already
                                  'instead of being blown into strings (OrcaSlicer turns it back on after the change)')]
 
 
+def no_layout_message(plan, proven):
+    k = plan.job.k
+    if proven:
+        msg = ("No possible layout for this print's %d colors: stock feeders can't retract, so a stock-fed color must be "
+               "the last color on its head, and the remaining tools can't take the rest." % k)
+    else:
+        msg = ("Couldn't find a layout for this print's %d colors before the search stopped. Stock feeders can only take a "
+               "color that's the last one on its head; enable more BMCU channels, or let the search run longer." % k)
+    if plan.nozzle_off:
+        msg += ' (%s are left out: their head has a different nozzle size than the print was sliced for.)' % \
+            ', '.join('T%d' % t for t in sorted(plan.nozzle_off))
+    return msg
+
+
+def run_search(plan, solver, ui=False):
+    """One layout search (relaxing the keep-materials-apart rule if it has to). The pick,
+    or None when nothing fits. Raises on a search error."""
+    while True:
+        solver.start(*plan.solve_args())
+        if not solver.wait(1.0):
+            if ui:
+                gui_solve_wait(solver, plan.kS)
+            else:
+                while not solver.wait(1.0):
+                    pass
+        if solver.error is not None:
+            raise solver.error
+        if solver.result is None and plan.use_mat_rule:
+            plan.use_mat_rule = False; plan.mat_forced = True
+            continue
+        return solver.result
+
+
+def combine_to_fit(plan, solver, ui=False):
+    """Nothing fits with the colors as they are: combine the closest, most-alternating
+    colors onto shared tools, a pair at a time, until a layout fits. Updates plan in place
+    with that recommendation (plan.combined says why). False if even that fails."""
+    reason = no_layout_message(plan, solver.last_proven)
+    for cap in range(plan.kS - 1, 0, -1):
+        p2 = Plan(plan.job)
+        p2.forced_groups = getattr(plan, 'forced_groups', None)
+        p2.max_groups = cap
+        p2.search_ms = COMBINE_SEARCH_MS
+        p2.build()
+        if p2.kS > cap:
+            continue
+        pick = run_search(p2, solver, ui)
+        if pick is not None:
+            p2.combined = reason
+            p2.finish(pick)
+            plan.__dict__.update(p2.__dict__)
+            return True
+    return False
+
+
+def solve_plan(plan, solver, ui=False):
+    """Run the layout search on a built plan and finish it: the best layout; else the best
+    one with colors combined; else finish_manual() with the reason. Raises on a search error."""
+    pick = run_search(plan, solver, ui)
+    if pick is not None:
+        plan.finish(pick)
+    elif not combine_to_fit(plan, solver, ui):
+        plan.finish_manual(no_layout_message(plan, solver.last_proven))
+
+
+def shared_groups(assign):
+    """Colors that share a tool in an assignment, as sorted lists of color indexes."""
+    by = {}
+    for i, t in enumerate(assign):
+        by.setdefault(t, []).append(i)
+    return sorted(sorted(g) for g in by.values() if len(g) > 1)
+
+
+def tools_signature():
+    """What the layout search depends on from the Printer tools window (not the refresh time)."""
+    return json.dumps([SETTINGS['tools'], [bool(SETTINGS[k]) for k, _ in TOOL_OPTIONS]], sort_keys=True, default=str)
+
+
+def retry_after_tools(host, msg):
+    """Show Printer tools for a print no layout can take. True: something changed there,
+    so search again. Otherwise the export stops with the reason instead of reopening."""
+    sig = tools_signature()
+    if not gui_tools_dialog(host, msg):
+        fail(msg)
+    if tools_signature() != sig:
+        return True
+    fail(msg + " Nothing was changed in Printer tools, so the export was stopped. Change the tools "
+         "(or the model's colors) and slice again.")
+
+
 def gui_tools_dialog(host, notice):
     st = {'tools': [tool_record(t) for t in SETTINGS['tools']], 'from': str(SETTINGS['toolsFrom'] or ''),
           'ok': False, 'busy': False, 'fresh': True, 'err': ''}
     intro = ('Untick a tool to keep the optimizer off it. "Orca slot" is the filament slot that normally stands for that tool - '
-             "your slot layout. A stock feeder on a head with BMCU channels is locked out (BMCU-Klipper owns that head), and a "
-             "head with stock filament already in it is locked to that filament until it's pulled out by hand. BMCU routing to "
+             "your slot layout. A stock feeder on a head with BMCU channels can't retract, so it's only used as that head's last "
+             "color, and only while no BMCU filament is in the head. A head with stock filament already in it is locked to that "
+             "filament until it's pulled out by hand. BMCU routing to "
              'heads is set in the BMCU panel; press Refresh after changing it.')
 
     def view():
         tools = st['tools']
-        owned = {r['head'] for r in tools if r['source'] == 'bmcu' and r['routed'] and r['head'] > 0}
         locked = {r['head'] for r in tools if r['source'] == 'stock' and r['stockLoaded']}
         rows = []
         for r in tools:
-            shared = r['source'] == 'stock' and r['head'] in owned
-            is_locked = (r['source'] == 'bmcu' and r['head'] in locked) or shared
-            if shared:
-                ht = 'Head %d - locked by BMCU' % r['head']
+            held = stock_blocked(r, tools)
+            is_locked = (r['source'] == 'bmcu' and r['head'] in locked) or held
+            if held:
+                ht = 'Head %d - locked: %s' % (r['head'], r.get('stockBlockWhy') or 'held by BMCU-Klipper (press Refresh)')
             elif is_locked:
-                ht = 'Head %d - locked: stock filament is in this head' % r['head']
+                ht = 'Head %d - locked: %s' % (r['head'], stock_block_text(r['head'], tools))
+            elif r['source'] == 'stock' and r['stockLoaded'] and r['stockPull']:
+                ht = 'Head %d - parked in the feeder' % r['head']
             elif r['source'] == 'stock' and r['stockLoaded']:
                 ht = 'Head %d - filament in head' % r['head']
+            elif r['source'] == 'stock' and shares_bmcu_head(r, tools):
+                ht = 'Head %d - shared with BMCU: last color only' % r['head']
             else:
                 ht = ('Head %d' % r['head']) if r['head'] > 0 else 'not routed'
             rows.append({'label': 'T%d  %s  [%s]' % (r['tool'], r['label'], filament_where(r)), 'head': ht,
@@ -1933,8 +2128,7 @@ def gui_tools_dialog(host, notice):
                 fr = (f.get('rows') or [])[i] if i < len(f.get('rows') or []) else None
                 if not fr:
                     continue
-                owned = any(o['source'] == 'bmcu' and o['routed'] and o['head'] == r['head'] for o in st['tools'])
-                blocked = (r['source'] == 'stock' and owned) or (r['source'] == 'bmcu' and any(
+                blocked = stock_blocked(r, st['tools']) or (r['source'] == 'bmcu' and any(
                     o['source'] == 'stock' and o['head'] == r['head'] and o['stockLoaded'] for o in st['tools']))
                 if r['routed'] and not blocked:
                     r['enabled'] = bool(fr.get('on'))
@@ -2153,7 +2347,7 @@ function render() { var a = document.getElementById('app'); a.innerHTML = '';
     V.also.forEach(function (p) { r3.appendChild(chk(p.name, p.on, function (v) { send({cmd: 'also', i: p.i, value: v}); }, V.locked)); });
     a.appendChild(r3); a.appendChild(h('div', {class: 'muted small'}, ['Each printer needs the same tools on the same heads with the right filament loaded; Save & print checks them all first.'])); }
   a.appendChild(h('p', {class: 'muted small'}, [V.footer]));
-  var bar = h('div', {class: 'bar'}, [btn('Printer tools...', {cmd: 'tools'}, {disabled: V.locked}), btn('Recommended', {cmd: 'rec'}, {disabled: V.locked}),
+  var bar = h('div', {class: 'bar'}, [btn('Printer tools...', {cmd: 'tools'}, {disabled: V.locked}), btn('Recommended', {cmd: 'rec'}, {disabled: V.locked || !V.has_rec}),
      btn('Reset to default', {cmd: 'reset'}, {disabled: V.locked}), h('span', {class: 'sp'}), btn('Cancel export', {cmd: 'cancel'}, {disabled: V.locked}),
      V.uploads ? null : btn(V.printing ? 'Checking printers...' : 'Save & print', {cmd: 'print'}, {disabled: !V.can_print || V.locked}),
      btn(V.uploads ? (V.printing ? 'Checking the printer...' : 'Save & send') : 'Save file', {cmd: 'ok'}, {primary: true, disabled: !V.can_ok || V.locked})]);
@@ -2170,7 +2364,9 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
     S = {'assign': list(plan.rec), 'bk': {}, 'host': host, 'opt': dict(opt), 'printing': False,
          'end': next((n for n, x in enumerate(END_MODES) if x[0] == SETTINGS['endMode']), 0),
          'also': {i for i, p in enumerate(PRINTERS) if i != ACTIVE['i'] and p['host'] and p['host'] in SETTINGS['alsoPrint']},
-         'menus': {}}
+         'menus': {}, 'checking': False, 'recheck_note': '',
+         # the colors sharing a tool that the current recommendation was searched with
+         'solved': [] if plan.no_layout else shared_groups(plan.rec)}
     tool_slot = {t: s + 1 for s, t in plan.slot_tool.items()}
     color_text = ['Slot %d   %s   %s' % (s + 1, j.types[s] if j.types and s < len(j.types) else '?', j.amount(s)) for s in j.used]
 
@@ -2233,7 +2429,9 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
                          'colors': colors, 'backup': backup})
         warns = []
         why = plan.stock_rule(a) or plan.nozzle_rule(a)
-        if why:
+        if S['checking']:
+            status = 'Rechecking the layout for the colors you shared...'
+        elif why:
             status = "This assignment can't be used."; warns.append(why)
         else:
             sw, hcn, b2b = plan.measure(a)
@@ -2247,7 +2445,18 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
             if e:
                 warns.append('%s had no filament at the last refresh - load it first, or the print will stop at the start.' % ', '.join(e))
         notices = []
-        if plan.merged:
+        if S['recheck_note']:
+            notices.append({'text': S['recheck_note']})
+        if plan.combined and not plan.no_layout:
+            names = '; '.join(' + '.join('slot %d' % (j.used[x] + 1) for x in g) + ' -> T%d' % plan.rec[g[0]]
+                              for g in shared_groups(plan.rec))
+            notices.append({'text': plan.combined + " So the recommendation combines colors: %s. Combined colors print in "
+                                    "the same filament. Share colors differently if you'd rather combine others." % names})
+        if plan.no_layout:
+            notices.append({'text': plan.no_layout + " Use \"Share T...\" on a color's menu to print it with another "
+                                    "color's tool (they come out in that tool's filament), or enable more tools in "
+                                    "Printer tools."})
+        if plan.merged and k > len(tools) and not plan.no_layout:
             notices.append({'text': "This print has %d colors but only %d tools, so some colors share a tool. The recommendation "
                                     "pairs close colors that alternate the most, which saves the most tool changes." % (k, len(tools))})
         if live_note:
@@ -2261,8 +2470,11 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
             'subtitle': '%s%s%d colors%s%d tools available' % (filename, sep, k, sep, len(tools)),
             'printers': [('%s  (%s)' % (p['name'], p['host'])) if p.get('name') else p['host'] for p in PRINTERS],
             'printer': ACTIVE['i'],
-            'rec': 'Recommended:   ' + sep.join(x for x in ['%d swaps' % plan.rec_swaps, plan.fmt_est(plan.rec),
-                                                         '%d spools to load' % plan.rec_moves] if x),
+            'rec': ('No layout found automatically - share tools between colors below until the assignment can be used.'
+                    if plan.no_layout else
+                    ('Recommended (colors combined):   ' if plan.combined else 'Recommended:   ') + sep.join(x for x in ['%d swaps' % plan.rec_swaps, plan.fmt_est(plan.rec),
+                                                             '%d spools to load' % plan.rec_moves] if x)),
+            'has_rec': not plan.no_layout,
             'notices': notices, 'tools': rows,
             'unavail': [{'label': tool_label(r), 'why': why_} for r, why_ in plan.unavail],
             'status': status, 'warns': warns, 'heads': hv,
@@ -2277,8 +2489,9 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
                                               for i, p in enumerate(PRINTERS) if i != ACTIVE['i'] and p['host'] and p['host'] != S['host']],
             'footer': 'Load each spool on the tool shown before printing. Colors on different heads switch for free; two colors on '
                       'the same head cost an unload and load each time the print alternates between them. ' + frm,
-            'can_ok': not why, 'can_print': (not why) and (not orca_uploads) and bool(S['host'].strip()) and not S['printing'],
-            'printing': S['printing'], 'locked': hv['running'] or bool(hv['busy']) or S['printing'],
+            'can_ok': not why and not S['checking'],
+            'can_print': (not why) and (not orca_uploads) and bool(S['host'].strip()) and not S['printing'] and not S['checking'],
+            'printing': S['printing'], 'locked': hv['running'] or bool(hv['busy']) or S['printing'] or S['checking'],
         }
 
     def check_all(h, a, picked):
@@ -2292,9 +2505,47 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
             warn += ['%s: %s' % (printer_name(p), x) for x in w2]
         return block, warn
 
+    def recheck():
+        """After a change to which colors share a tool, search again with those colors
+        kept together and update Recommended. The user's own layout is left as it is."""
+        groups = shared_groups(S['assign'])
+        if groups == S['solved']:
+            return
+        S['checking'] = True; S['recheck_note'] = ''
+
+        def work():
+            try:
+                p2 = Plan(j)
+                p2.forced_groups = groups
+                p2.build()
+                solve_plan(p2, Solver())
+                plan.__dict__.update(p2.__dict__)
+                S['solved'] = groups
+                a = S['assign']
+                usable = not (plan.stock_rule(a) or plan.nozzle_rule(a))
+                # never change the user's layout here: only update Recommended and say so
+                if plan.no_layout:
+                    S['recheck_note'] = ('Rechecked with the colors you shared: no layout that keeps them together can be '
+                                         'used. Share more colors, or enable more tools.')
+                elif not usable:
+                    S['recheck_note'] = ("This layout can't be used (see below). Recommended now has the best layout that "
+                                         'keeps the colors you shared together%s - press Recommended to use it.' %
+                                         (' and combines more colors' if plan.combined else ''))
+                else:
+                    better = (plan.rec_time is not None and plan.print_seconds(a) is not None and
+                              plan.rec_time < plan.print_seconds(a)) or plan.rec_swaps < plan.measure(a)[0]
+                    S['recheck_note'] = ('Rechecked with the colors you shared: a faster layout that keeps them together '
+                                         'is available - press Recommended.' if better else
+                                         'Rechecked with the colors you shared: this layout is already the best for them.')
+            except Exception as e:
+                S['recheck_note'] = "Couldn't recheck the layout: %s" % e
+            S['checking'] = False
+            w.push()
+        in_thread(work)
+
     def act(m):
         cmd = m.get('cmd')
-        locked = hc.running or bool(hc.busy) or S['printing']
+        locked = hc.running or bool(hc.busy) or S['printing'] or S['checking']
         if hc.action(m):
             return
         if locked:
@@ -2311,6 +2562,7 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
                     if S['assign'][x] == to:
                         S['assign'][x] = frm_t
             S['assign'][i] = to
+            recheck()
         elif cmd == 'backup':
             t = int(m.get('t', -1)); vals = (S.get('bkvals') or {}).get(t) or [-1]
             p = int(m.get('pick', 0)); v = vals[p] if 0 <= p < len(vals) else -1
@@ -2319,9 +2571,11 @@ def gui_assignment(plan, host, opt, orca_uploads, live_note, filename):
                 if x != t and b == v and b >= 0:
                     del S['bk'][x]
         elif cmd == 'rec':
-            S['assign'] = list(plan.rec)
+            if not plan.no_layout:
+                S['assign'] = list(plan.rec)
         elif cmd == 'reset':
             S['assign'] = list(plan.reset_of)
+            recheck()
         elif cmd == 'opt':
             key = m.get('key')
             if key == 'host':
@@ -2667,14 +2921,13 @@ class Plan:
                 self.unavail.append((r, 'Kept free as a backup spool for T%d (Printer tools)' % self.spare_for[r['tool']]))
                 continue
             h = r['head']
-            bmcu_on = any(o['source'] == 'bmcu' and o['routed'] and o['head'] == h for o in st)
             stock_in = any(o['source'] == 'stock' and o['head'] == h and o['stockLoaded'] for o in st)
-            if r['source'] == 'stock' and bmcu_on:
-                why = 'Head %d is locked by BMCU' % h
+            if stock_blocked(r, st):
+                why = 'Head %d: %s' % (h, r.get('stockBlockWhy') or 'held by BMCU-Klipper - press Refresh from printer')
             elif not r['routed'] or h <= 0:
                 why = 'Not routed to a head'
             elif r['source'] == 'bmcu' and stock_in:
-                why = "Head %d's stock feeder has filament in the head - unload it and pull it out to use this channel" % h
+                why = 'Head %d: %s to use this channel' % (h, stock_block_text(h, st))
             elif not r['enabled']:
                 why = 'Turned off in Printer tools'
             else:
@@ -2708,13 +2961,24 @@ class Plan:
             prev = h
         return swaps, head_changes, b2b
 
+    def stock_swaps(self, tool_of):
+        """Swaps whose new tool is a stock feeder (the head held another tool before)."""
+        loaded = {}; n = 0
+        for c in self.job.seq_c:
+            t = tool_of[c]; h = self.head_of.get(t, 0)
+            if loaded.get(h, -1) != -1 and loaded[h] != t and self.tool_rec.get(t, {}).get('source') == 'stock':
+                n += 1
+            loaded[h] = t
+        return n
+
     def print_seconds(self, tool_of):
         j = self.job
         if j.orca_sec is None:
             return None
         sw, hc, b2b = self.measure(tool_of)
         n = max(0, len(j.seq_c) - 1)
-        return j.orca_sec - j.orca_change * n + j.hc_sec * hc + BACKGROUND_SWAP_EXTRA * (sw - b2b) + SWAP_SECONDS * b2b
+        return (j.orca_sec - j.orca_change * n + j.hc_sec * hc + BACKGROUND_SWAP_EXTRA * (sw - b2b) + SWAP_SECONDS * b2b
+                + STOCK_SWAP_EXTRA * self.stock_swaps(tool_of))
 
     def prep_seconds(self, tool_of, bed, flow):
         sec = 0
@@ -2805,10 +3069,13 @@ class Plan:
         if not src or src['source'] != 'bmcu' or t not in tool_of:
             return []
         st = SETTINGS['tools']
+        # a refill onto a head after its stock filament has loaded would push into an occupied path
+        stock_heads = {self.tool_rec[x]['head'] for x in tool_of
+                       if x >= 0 and x in self.tool_rec and self.tool_rec[x]['source'] == 'stock'}
         out_ = []
         for r in st:
             if (r['source'] != 'bmcu' or r['tool'] == t or r['tool'] in tool_of or not r['present'] or
-                    not r['enabled'] or r.get('uncertain') or tool_locked(r, st)):
+                    not r['enabled'] or r.get('uncertain') or tool_locked(r, st) or r['head'] in stock_heads):
                 continue
             if str(r['material']).strip().upper() != str(src['material']).strip().upper() or not r['material']:
                 continue
@@ -2893,14 +3160,18 @@ class Plan:
         self.use_mat_rule = bool(SETTINGS['separateMaterials']) and len(j.mat_ids) > 1
         self.mat_forced = False
 
-        # More colors than tools: put the closest colors (same type first) on shared tools
+        # More colors than tools: put the closest colors (same type first) on shared tools.
+        # Colors the user shared in the window (forced_groups) stay together.
         grp_of = list(range(k))
         self.merged = False
-        if k > nT:
+        forced = [sorted(set(g)) for g in (getattr(self, 'forced_groups', None) or []) if len(set(g)) > 1]
+        cap = nT if getattr(self, 'max_groups', None) is None else max(1, min(nT, self.max_groups))
+        if k > cap or forced:
             self.merged = True
-            groups = [[i] for i in range(k)]
+            taken = {x for g in forced for x in g}
+            groups = [list(g) for g in forced] + [[i] for i in range(k) if i not in taken]
             color_ok = 64 * 64
-            while len(groups) > nT:
+            while len(groups) > cap:
                 grp = [0] * k
                 for g, members in enumerate(groups):
                     for x in members:
@@ -2949,7 +3220,7 @@ class Plan:
                     grp_of[x] = g
         self.grp_of = grp_of
         if self.merged:
-            kS = nT
+            kS = max(grp_of) + 1
             seq_s = []
             for c in j.seq_c:
                 g = grp_of[c]
@@ -2966,15 +3237,30 @@ class Plan:
 
     def solve_args(self):
         return (self.kS, self.seq_s, [self.head_of[t] for t in self.tools], self.no_retract, self.mv_s, self.sr_s,
-                SEARCH_TIME_MS, self.job.w_swap, self.job.w_b2b,
+                getattr(self, 'search_ms', None) or SEARCH_TIME_MS, self.job.w_swap, self.job.w_b2b,
                 self.mat_s if self.use_mat_rule else None)
 
     def finish(self, pick):
         j = self.job
+        self.no_layout = ''
+        self.combined = getattr(self, 'combined', '')
         self.rec = [self.tools[pick[self.grp_of[i]]] for i in range(j.k)]
         self.rec_swaps = self.measure(self.rec)[0]
         self.rec_moves = self.moves(self.rec)
         self.rec_time = self.print_seconds(self.rec)
+        self._finish_common()
+
+    def finish_manual(self, reason):
+        """No layout found: open the window on the slot layout so the user can share
+        tools between colors until it's printable. There's no recommendation."""
+        self.no_layout = reason
+        self.combined = ''
+        self._finish_common()
+        self.rec = list(self.reset_of)
+        self.rec_swaps = self.rec_moves = self.rec_time = None
+
+    def _finish_common(self):
+        j = self.job
         if self.default_valid:
             self.def_swaps = self.measure(self.default_of)[0]
             self.def_time = self.print_seconds(self.default_of)
@@ -3033,10 +3319,14 @@ class Plan:
                                      '(or BMCU_ROUTE_CONFIRM DEVICE=%s CHANNEL=%d STATE=LOADED / PARKED / EMPTY).' % (lr['head'], u['label'], u['tool'], u['device'], u['channel']))
                 if lr['source'] == 'bmcu':
                     if any(x['source'] == 'stock' and x['head'] == lr['head'] and x['stockLoaded'] for x in res):
-                        block.append("Head %d's stock feeder has filament in the head, so T%d can't load." % (lr['head'], t))
+                        block.append("Head %d: %s, so T%d can't load." % (lr['head'], stock_block_text(lr['head'], res), t))
                 else:
-                    if any(x['source'] == 'bmcu' and x['routed'] and x['head'] == lr['head'] for x in res):
-                        block.append("Head %d is locked by BMCU, so T%d can't be used." % (lr['head'], t))
+                    if stock_blocked(lr, res):
+                        block.append("Head %d: %s, so T%d can't be used." % (
+                            lr['head'], lr.get('stockBlockWhy') or 'BMCU-Klipper still holds this head', t))
+                    elif lr.get('stockAutoOff') and shares_bmcu_head(lr, res):
+                        warn.append("Head %d's stock feeder has Auto Loading off, so the switch to T%d during the print will fail. "
+                                    "Turn Auto Loading on for head %d on the printer's screen." % (lr['head'], t, lr['head']))
             # the right filament type where it's expected (colors aren't checked)
             if lr['present']:
                 p_mat = j.slot_type(s).upper(); l_mat = str(lr['material']).strip().upper()
@@ -3309,12 +3599,15 @@ def rewrite(job, plan, choice, prep_sec, backups=None, end_mode=''):
                     if final_sec is not None and cur_tool != tc_cur and cur_tool <= plan.max_tool:
                         th = head_of.get(cur_tool, 0)
                         if tc_cur >= 0:
+                            swapped = th in tc_loaded and tc_loaded[th] != cur_tool
                             if th == tc_prev_head:
                                 cost = SWAP_SECONDS
-                            elif th in tc_loaded and tc_loaded[th] != cur_tool:
+                            elif swapped:
                                 cost = hc_sec + BACKGROUND_SWAP_EXTRA
                             else:
                                 cost = hc_sec
+                            if swapped and plan.tool_rec.get(cur_tool, {}).get('source') == 'stock':
+                                cost += STOCK_SWAP_EXTRA
                             extra_so_far += cost - orca_change
                         tc_loaded[th] = cur_tool; tc_prev_head = th; tc_cur = cur_tool
                 if not re_a.search(n.split(';', 1)[0]):   # leave "M104 S0 Tn A0" head shutdowns alone
@@ -3420,41 +3713,24 @@ def main(path):
             if plan.nozzle_off:
                 msg = ('This print uses %d colors but no tool can take them: %s have a different nozzle size than the print '
                        'was sliced for.' % (k, ', '.join('T%d' % t for t in sorted(plan.nozzle_off))))
-            if gui_tools_dialog(target_host, msg):
+            if retry_after_tools(target_host, msg + ' Enable more tools here.'):
                 continue
-            fail(msg + ' Enable more tools in the Printer tools window.')
         plan.build()
-        while True:
-            solver.start(*plan.solve_args())
-            if not solver.wait(1.0):
-                gui_solve_wait(solver, plan.kS)
-            if solver.error is not None:
-                fail('tool layout search failed: %s' % solver.error)
-            pick = solver.result
-            if pick is None and plan.use_mat_rule:
-                # not enough heads to keep every material apart: allow sharing and say so
-                plan.use_mat_rule = False; plan.mat_forced = True
-                continue
-            break
-        if pick is None:
-            if solver.last_proven:
-                msg = ("No possible layout for this print's %d colors: stock feeders can't retract, so a stock-fed color must be "
-                       "the last color on its head, and the remaining tools can't take the rest." % k)
-            else:
-                msg = ("Couldn't find a layout for this print's %d colors before the search stopped. Stock feeders can only take a "
-                       "color that's the last one on its head; enable more BMCU channels, or let the search run longer." % k)
-            if plan.nozzle_off:
-                msg += ' (%s are left out: their head has a different nozzle size than the print was sliced for.)' % \
-                    ', '.join('T%d' % t for t in sorted(plan.nozzle_off))
-            if gui_tools_dialog(target_host, msg):
-                continue
-            fail(msg)
-        plan.finish(pick)
-        if plan.rec_time is not None and plan.def_time is not None:
+        try:
+            solve_plan(plan, solver, ui=True)
+        except Exception as e:
+            fail('tool layout search failed: %s' % e)
+        if plan.no_layout:
+            out('%s: %s' % (TITLE, plan.no_layout))
+        elif plan.combined:
+            out('%s: %s Recommending a layout with colors combined.' % (TITLE, plan.combined))
+        if plan.no_layout or plan.combined:
+            better = True
+        elif plan.rec_time is not None and plan.def_time is not None:
             better = plan.rec_time < plan.def_time
         else:
             better = plan.def_swaps is None or plan.rec_swaps < plan.def_swaps
-        want_gui = ALWAYS_SHOW_GUI or not plan.default_valid or better
+        want_gui = ALWAYS_SHOW_GUI or not plan.default_valid or better or bool(plan.no_layout or plan.combined)
         if not want_gui:     # the slot layout is already the best: no window needed
             choice = plan.default_of
             break
@@ -3516,7 +3792,12 @@ def main(path):
         summary += ' (backups %s)' % ', '.join('T%d->T%d' % kv for kv in sorted(backups.items()))
     def_note = ('slot layout %d' % plan.def_swaps) if plan.default_valid else 'slot layout n/a'
     proof = 'proven best' if solver.last_proven else 'best found'
-    swap_note = 'swaps %d (recommended %d, %s; %s)' % (final[0], plan.rec_swaps, proof, def_note)
+    if plan.no_layout:
+        swap_note = 'swaps %d (assigned by hand - no layout found automatically; %s)' % (final[0], def_note)
+    elif plan.combined:
+        swap_note = 'swaps %d (recommended %d with colors combined to fit; %s)' % (final[0], plan.rec_swaps, def_note)
+    else:
+        swap_note = 'swaps %d (recommended %d, %s; %s)' % (final[0], plan.rec_swaps, proof, def_note)
     if final_sec is not None:
         swap_note += ' | est. %s' % fmt_duration(final_sec + prep_sec)
         if prep_sec > 0:

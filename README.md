@@ -13,7 +13,9 @@ Mostly AI, but it works.
 - **Live printer setup.** On every export it reads which head each BMCU channel is routed to, the filament type and color in each tool, and what's loaded in each head.
 - **Best tool layout.** A search finds the layout with the fewest swaps and the shortest print time, then proves no better layout exists. It stops after 30 seconds and keeps the best layout it found. Ties go to tools already holding the closest color and the same filament type.
 - **More colors than tools.** The closest colors, same filament type first, are combined onto shared tools, only as many as needed.
-- **Assignment window.** Swap, move or share colors per tool, see why a tool can't be used, and compare the recommended layout with your slot layout, including swaps and estimated print time.
+- **Assignment window.** Swap, move or share colors per tool, see why a tool can't be used, and compare the recommended layout with your slot layout, including swaps and estimated print time. Changing which colors share a tool rechecks the layout with those colors kept together and updates Recommended; your own layout is never changed, and the window tells you if it can't be used.
+- **Combining colors when nothing fits.** If no layout can print the model with every color on its own tool (stock feeders can only print a head's last color), the recommendation combines the fewest, closest colors needed to make it printable, and says which. You can share colors differently instead.
+- **Stock feeders on BMCU heads.** A stock feeder on a head shared with BMCU channels is used for that head's last color; BMCU filament already in the head is unloaded when the print switches to the stock feeder (needs a BMCU-Klipper build with the stock hand-back fixes).
 - **Printer checks.** Before printing it checks for the right filament and type in the right place, correct routing, and uncertain routes. The printer refuses to start if a channel was moved to another head since slicing.
 - **Backup spools.** If a spool runs out, the print continues from a spool you pick, or automatically from a same-type, close-color spool.
 - **End of print.** You choose what happens to the BMCU filament: BMCU decides, Unload, Keep loaded, or As sliced.
@@ -23,7 +25,7 @@ Mostly AI, but it works.
 - **Cleaner tool changes.**
   - It removes the un-retract Orca adds after a change to a BMCU tool, which pushes a blob out at the prime tower.
   - It turns the part cooling fan off before each tool change, so the purge drops as a blob instead of being blown into strings. Orca turns the fan back on after the change.
-- **Accurate time estimates.** The estimated print time and the M73 progress lines are rewritten to include swap, bed-leveling and calibration time.
+- **Accurate time estimates.** The estimated print time and the M73 progress lines are rewritten to include swap, bed-leveling and calibration time, including the slower load when a head switches to its stock feeder.
 - **BMCU panel.** A panel beside the 3D view shows routing and loaded filament, and has unload buttons.
 - **Adds itself to U1 process profiles** when a Snapmaker U1 printer profile is used.
 
@@ -76,7 +78,11 @@ After you add a printer that wasn't covered by the first permission prompt, rest
 
 ### Printer tools
 
-**Printer tools…** shows BMCU-Klipper's live setup: which T number each channel is, which head it's routed to, and what's loaded. Untick tools the plugin must not use, and set your slot layout. Options:
+**Printer tools…** shows BMCU-Klipper's live setup: which T number each channel is, which head it's routed to, and what's loaded. Untick tools the plugin must not use, and set your slot layout.
+
+A stock feeder on a head that also has BMCU channels can be used too. It can't retract, so it's only given the last color that head prints, If BMCU filament is still in that head, BMCU-Klipper unloads it when the print first switches to the stock feeder, so you don't have to unload it beforehand. Turn on Auto Loading for that head on the printer, or the switch to the stock feeder during the print will fail. This needs a BMCU-Klipper build that can switch a BMCU head back to its stock feeder mid-print; on stock BMCU-Klipper 1.1.2 these stock feeders stay locked, as before. Settings saved by an older version keep stock feeders on shared heads turned off; tick them in Printer tools to use them.
+
+Options:
 
 - Prefer tools already holding the print's colors.
 - Keep different filament types on separate heads.
