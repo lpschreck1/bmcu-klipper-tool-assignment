@@ -5,7 +5,7 @@
 # name = "BMCU-Klipper Tool Assignment"
 # description = "For the Snapmaker U1 with BMCU-Klipper. On every export it reads the printer's live tool setup, puts the print's colors on the tools that need the fewest filament swaps, and lets you adjust it in a window. Includes printer checks, backup spools, unload buttons, several printers, and bed leveling / flow calibration / timelapse for Orca's Print button. Adds itself to Snapmaker U1 process profiles and includes a BMCU panel beside the 3D view."
 # author = "Lawrence Schreck and Claude (Anthropic)"
-# version = "1.3.0"
+# version = "1.3.1"
 # ///
 #
 # BMCU-Klipper Tool Assignment
@@ -176,12 +176,18 @@ import urllib.request
 ALWAYS_SHOW_GUI = True
 # Tool-change timing (seconds), used to pick the fastest layout and to correct the print
 # time estimate (OrcaSlicer counts every tool change the same).
-SWAP_SECONDS = 90             # filament swap on the head that's printing (no background swap)
-BACKGROUND_SWAP_EXTRA = 15    # extra over a normal head change when BMCU swapped in the background
+# Measured on a U1 with PLA, 2026-12-27 to 12-29 (about 70 swaps in two Benchys and a cup):
+#   head change, right filament already in the head: 4-5 s (Orca's 5 s is right)
+#   swap in the background: 74 s in all. BMCU only does the long pull-back and feed in the
+#     background; the print still waits while the old head forms its tip, cuts and cleans
+#     (about 39 s) and the new head grips and primes the filament (about 30 s).
+#   swap on the head that's printing: 72 s
+SWAP_SECONDS = 72             # filament swap on the head that's printing (no background swap)
+BACKGROUND_SWAP_EXTRA = 69    # extra over a normal head change when BMCU swapped in the background
 # A swap to a stock feeder on a head the BMCU also feeds is slower: Snapmaker's own load
 # pushes the filament from the feeder, then heats, checks and purges (about 70 s measured
-# on a U1, against about 15 s for a prestaged BMCU channel).
-STOCK_SWAP_EXTRA = 55         # added to either kind of swap when the new tool is a stock feeder
+# on a U1, against about 34 s for a prestaged BMCU channel, head change included).
+STOCK_SWAP_EXTRA = 36         # added to either kind of swap when the new tool is a stock feeder
 HEAD_CHANGE_SECONDS = None    # change to another head; None = Orca's machine_tool_change_time
 # Added before the print when Save & print runs them. Snapmaker's figures: bed leveling
 # about 5-7 minutes; dynamic flow calibration about 3m30s per head the print uses.
